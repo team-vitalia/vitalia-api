@@ -9,6 +9,8 @@ MÉTODO (estadístico, explicable, sin dependencias externas):
   4. Se mide la precisión con un backtest (error porcentual ponderado a 1 semana).
 
 La IA (Groq) NO calcula nada: solo redacta recomendaciones a partir de estos números.
+Lo mismo aplica al perfil de prescripción (`perfil_prescripcion`): qué médicos recetan
+cada medicamento y en qué proporción se calcula aquí, nunca en el modelo.
 Es una estimación estadística: no considera brotes, campañas, cambios de proveedor
 ni eventos extraordinarios, así que debe revisarla una persona antes de comprar.
 """
@@ -19,12 +21,19 @@ from datetime import date, datetime, timedelta
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from app.models.doctor import Doctor
+from app.models.doctor_especialidad import DoctorEspecialidad
+from app.models.especialidad import Especialidad
 from app.models.inventario import Inventario
+from app.models.item_receta import ItemReceta
 from app.models.medicamento import Medicamento
 from app.models.movimiento_inventario import MovimientoInventario
+from app.models.receta import Receta
 from app.models.tipo_movimiento_inventario import TipoMovimientoInventario
+from app.models.usuario import Usuario
 from app.services.inventario_service import (
-    TIPO_CONSUMO, TIPO_DISPENSACION, TIPO_MERMA, TIPO_SALIDA, expresion_stock_vigente,
+    ESTADO_RECETA_CANCELADA, TIPO_CONSUMO, TIPO_DISPENSACION, TIPO_MERMA, TIPO_SALIDA,
+    expresion_stock_vigente,
 )
 
 TIPOS_DEMANDA = (TIPO_DISPENSACION, TIPO_CONSUMO, TIPO_SALIDA)
@@ -326,4 +335,164 @@ def panel_analitico(db: Session, clinica_id: int | None, meses: int = 6, hoy: da
             {"tipo_articulo": t, "unidades": v["unidades"], "valor": round(v["valor"], 2)} for t, v in sorted(stock_tipo.items())
         ],
         "caducidad_unidades": caducidad,
+    }
+
+
+# ------------------------------------------------------------------ prescripción por médico
+def _nombre_completo(nombre, ap_paterno, ap_materno) -> str:
+    partes = [p.strip() for p in (nombre, ap_paterno, ap_materno) if p and p.strip()]
+    return " ".join(partes)
+
+
+def _pct(parte: float, total: float) -> float:
+    return round(100 * parte / total, 1) if total else 0.0
+
+
+def perfil_prescripcion(
+    db: Session,
+    clinica_id: int | None,
+    dias: int = 90,
+    top_medicamentos: int = 5,
+    top_doctores: int = 5,
+    hoy: date | None = None,
+) -> dict:
+    """¿Qué medicamentos se recetan más y QUÉ MÉDICOS los recetan?
+
+    Se basa en las recetas emitidas (no canceladas) de los últimos `dias`. Cada renglón
+    de receta (`items_receta`) cuenta como una prescripción del medicamento.
+
+    Para cada uno de los `top_medicamentos` más recetados devuelve:
+      * participacion_pct: % que representa del total de prescripciones del periodo.
+      * prescriptores: los `top_doctores` médicos que más lo recetan, con su % DENTRO
+        de ese medicamento (p. ej. «el Dr. X receta el 40 % del paracetamol»).
+      * concentracion_top3_pct: qué % del medicamento recae en sus 3 principales médicos.
+
+    Solo datos agregados: nunca pacientes ni diagnósticos.
+    """
+    hoy = hoy or date.today()
+    desde = datetime.combine(hoy - timedelta(days=dias), datetime.min.time())
+
+    nombre_doctor = (
+        func.coalesce(Usuario.nombre, "").label("nombre"),
+        Usuario.apellido_paterno.label("ap_paterno"),
+        Usuario.apellido_materno.label("ap_materno"),
+    )
+    q = (
+        db.query(
+            Medicamento.id_PK.label("medicamento_id"),
+            Medicamento.nombre.label("medicamento"),
+            Medicamento.presentacion.label("presentacion"),
+            Doctor.id_PK.label("doctor_id"),
+            *nombre_doctor,
+            Especialidad.nombre.label("especialidad"),
+            func.count(ItemReceta.id_PK).label("lineas"),
+            func.count(func.distinct(Receta.id_PK)).label("recetas"),
+            func.coalesce(func.sum(ItemReceta.cantidad), 0).label("unidades"),
+        )
+        .join(Receta, ItemReceta.receta_id_FK == Receta.id_PK)
+        .join(Medicamento, ItemReceta.medicamento_id_FK == Medicamento.id_PK)
+        .join(Doctor, Receta.doctor_id_FK == Doctor.id_PK)
+        .join(Usuario, Doctor.usuario_id_FK == Usuario.id_PK)
+        .outerjoin(Especialidad, Doctor.especialidad_id_FK == Especialidad.id_PK)
+        .filter(
+            Receta.creado_en >= desde,
+            (Receta.estado.is_(None)) | (Receta.estado != ESTADO_RECETA_CANCELADA),
+            Medicamento.tipo_articulo == "medicamento",
+        )
+        .group_by(
+            Medicamento.id_PK, Medicamento.nombre, Medicamento.presentacion,
+            Doctor.id_PK, Usuario.nombre, Usuario.apellido_paterno, Usuario.apellido_materno,
+            Especialidad.nombre,
+        )
+    )
+    if clinica_id is not None:
+        q = q.filter(Medicamento.clinica_id_FK == clinica_id, Usuario.clinica_id_FK == clinica_id)
+
+    # Las especialidades de un médico viven en `doctor_especialidades`; la columna
+    # `doctores.especialidad_id_FK` suele estar vacía. Se usa como respaldo.
+    esp_extra: dict[int, list[str]] = defaultdict(list)
+    for doc_id, esp_nombre in (
+        db.query(DoctorEspecialidad.doctor_id_FK, Especialidad.nombre)
+        .join(Especialidad, DoctorEspecialidad.especialidad_id_FK == Especialidad.id_PK)
+        .order_by(DoctorEspecialidad.id_PK)
+        .all()
+    ):
+        if esp_nombre not in esp_extra[doc_id]:
+            esp_extra[doc_id].append(esp_nombre)
+
+    por_med: dict[int, dict] = {}
+    for f in q.all():
+        m = por_med.setdefault(
+            f.medicamento_id,
+            {
+                "medicamento_id": f.medicamento_id,
+                "nombre": f.medicamento,
+                "presentacion": f.presentacion,
+                "lineas": 0,
+                "unidades": 0,
+                "doctores": [],
+            },
+        )
+        m["lineas"] += int(f.lineas)
+        m["unidades"] += int(f.unidades or 0)
+        m["doctores"].append(
+            {
+                "doctor_id": f.doctor_id,
+                "doctor": _nombre_completo(f.nombre, f.ap_paterno, f.ap_materno) or f"Doctor #{f.doctor_id}",
+                "especialidad": f.especialidad or ", ".join(esp_extra.get(f.doctor_id, [])) or None,
+                "recetas": int(f.recetas),
+                "lineas": int(f.lineas),
+                "unidades": int(f.unidades or 0),
+            }
+        )
+
+    total_lineas = sum(m["lineas"] for m in por_med.values())
+
+    q_recetas = (
+        db.query(func.count(func.distinct(Receta.id_PK)))
+        .select_from(Receta)
+        .join(Doctor, Receta.doctor_id_FK == Doctor.id_PK)
+        .join(Usuario, Doctor.usuario_id_FK == Usuario.id_PK)
+        .filter(
+            Receta.creado_en >= desde,
+            (Receta.estado.is_(None)) | (Receta.estado != ESTADO_RECETA_CANCELADA),
+        )
+    )
+    if clinica_id is not None:
+        q_recetas = q_recetas.filter(Usuario.clinica_id_FK == clinica_id)
+    total_recetas = int(q_recetas.scalar() or 0)
+
+    medicamentos = []
+    ordenados = sorted(por_med.values(), key=lambda m: (-m["lineas"], m["nombre"] or ""))
+    for m in ordenados[:top_medicamentos]:
+        docs = sorted(m["doctores"], key=lambda d: (-d["lineas"], d["doctor"]))
+        prescriptores = [
+            {
+                "doctor": d["doctor"],
+                "especialidad": d["especialidad"],
+                "recetas": d["recetas"],
+                "unidades": d["unidades"],
+                "pct_del_medicamento": _pct(d["lineas"], m["lineas"]),
+            }
+            for d in docs[:top_doctores]
+        ]
+        medicamentos.append(
+            {
+                "medicamento_id": m["medicamento_id"],
+                "nombre": m["nombre"],
+                "presentacion": m["presentacion"],
+                "prescripciones": m["lineas"],
+                "unidades_recetadas": m["unidades"],
+                "participacion_pct": _pct(m["lineas"], total_lineas),
+                "total_doctores": len(docs),
+                "concentracion_top3_pct": _pct(sum(d["lineas"] for d in docs[:3]), m["lineas"]),
+                "prescriptores": prescriptores,
+            }
+        )
+
+    return {
+        "periodo_dias": dias,
+        "total_recetas": total_recetas,
+        "total_prescripciones": total_lineas,
+        "medicamentos": medicamentos,
     }

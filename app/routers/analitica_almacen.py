@@ -1,4 +1,3 @@
-
 import logging
 from datetime import date
 
@@ -19,10 +18,12 @@ from app.models.usuario import Usuario
 from app.services.groq_inventario_service import (
     analisis_por_reglas,
     analizar_con_groq,
+    combinar_prescripcion,
 )
 from app.services.prediccion_service import (
     calcular_predicciones,
     panel_analitico,
+    perfil_prescripcion,
 )
 from app.utils.auditoria import (
     ip_desde_request,
@@ -40,6 +41,9 @@ router = APIRouter(
 )
 
 ROLES = [ROL_ADMIN, ROL_ALMACEN, ROL_COORDINADOR]
+
+# Ventana de recetas usada para saber qué médicos recetan cada medicamento.
+PERIODO_PRESCRIPCION_DIAS = 90
 
 NOTA_METODO = (
     "Pronóstico estadístico (suavizado exponencial con tendencia amortiguada) "
@@ -150,6 +154,33 @@ def prediccion(
     }
 
 
+@router.get("/prescripciones")
+def prescripciones(
+    dias: int = Query(PERIODO_PRESCRIPCION_DIAS, ge=7, le=365),
+    top_medicamentos: int = Query(5, ge=1, le=20),
+    top_doctores: int = Query(5, ge=1, le=10),
+    db: Session = Depends(get_db),
+    usuario_actual: Usuario = Depends(get_current_user),
+):
+    """¿Qué medicamentos se recetan más y qué médicos los recetan? (sin IA).
+
+    Misma forma que `prescripcion` en /analisis-ia, con el texto redactado por reglas.
+    Si no hay recetas en el periodo devuelve `medicamentos: []` (no es un error).
+    """
+
+    exigir_rol(usuario_actual, ROLES)
+
+    perfil = perfil_prescripcion(
+        db,
+        clinica_de(usuario_actual),
+        dias=dias,
+        top_medicamentos=top_medicamentos,
+        top_doctores=top_doctores,
+    )
+
+    return combinar_prescripcion(perfil, None) or perfil
+
+
 @router.post("/analisis-ia")
 async def analisis_ia(
     datos: AnalisisIARequest,
@@ -182,8 +213,16 @@ async def analisis_ia(
 
     panel_datos = panel_analitico(db, clinica, 6)
 
-    # Solo datos agregados de inventario:
-    # no se envían pacientes ni usuarios a Groq.
+    # Qué médicos recetan más cada medicamento (cifras calculadas aquí, no por la IA).
+    # Se omite si el análisis es solo de insumos o equipo (no se recetan).
+    prescripcion = (
+        perfil_prescripcion(db, clinica, dias=PERIODO_PRESCRIPCION_DIAS)
+        if datos.tipo in (None, "medicamento")
+        else None
+    )
+
+    # Solo datos agregados de inventario y de prescripción (médico, especialidad
+    # y conteos): no se envían pacientes ni diagnósticos a Groq.
     payload = {
         "horizonte_dias": datos.horizonte_dias,
         "fecha": date.today().isoformat(),
@@ -212,6 +251,9 @@ async def analisis_ia(
         "consumo_mensual": panel_datos["consumo_mensual"],
         "caducidad_unidades": panel_datos["caducidad_unidades"],
     }
+
+    if prescripcion and prescripcion["medicamentos"]:
+        payload["prescripcion"] = prescripcion
 
     aviso = None
 
@@ -245,6 +287,11 @@ async def analisis_ia(
             "se muestra un análisis automático por reglas."
         )
 
+    prescripcion_final = combinar_prescripcion(
+        prescripcion,
+        analisis.get("prescripcion"),
+    )
+
     registrar_auditoria(
         db,
         usuario_actual,
@@ -263,7 +310,8 @@ async def analisis_ia(
     db.commit()
 
     return {
-        **analisis,
+        **{k: v for k, v in analisis.items() if k != "prescripcion"},
+        "prescripcion": prescripcion_final,
         "aviso": aviso,
         "articulos_analizados": len(relevantes),
         "nota": NOTA_METODO,
